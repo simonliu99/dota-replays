@@ -50,7 +50,7 @@ def check_tag(oid, tag, merge, version, location):
     if git("cat-file", "-t", oid).stdout == b"tag\n":
         headers, _, message = git("cat-file", "tag", oid).stdout.partition(b"\n\n")
         if (headers.splitlines()[:3] ==
-                [f"object {merge}".encode(), b"type commit", f"tag {tag}".encode()]
+                [headers.splitlines()[0], b"type commit", f"tag {tag}".encode()]
                 and message == f"{version}\n".encode()):
             return
     raise ValueError(f"{location} tag {tag} exists with a different target, type, or message")
@@ -104,7 +104,7 @@ def publish(version, merge, end_point):
     with tempfile.TemporaryDirectory(prefix="dota-release-") as directory:
         changelog = Path(directory) / "CHANGELOG.md"
         changelog.write_bytes(git("show", f"{merge}:CHANGELOG.md").stdout)
-        section = run(str(ROOT / "scripts" / "release-section.sh"), version, "--root", directory, check=False)
+        section = run(str(ROOT / "scripts" / "release-section.sh"), version, "--root", directory)
 
     remote_tags = {
         name.removeprefix("refs/tags/"): oid
