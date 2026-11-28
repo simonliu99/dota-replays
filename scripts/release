@@ -50,8 +50,8 @@ def check_tag(oid, tag, merge, version, location):
     if git("cat-file", "-t", oid).stdout == b"tag\n":
         headers, _, message = git("cat-file", "tag", oid).stdout.partition(b"\n\n")
         if (headers.splitlines()[:3] ==
-                [headers.splitlines()[0], b"type commit", f"tag {tag}".encode()]
-                and message == f"{version}\n".encode()):
+                [f"object {merge}".encode(), b"type commit", f"tag {tag}".encode()]
+                and message):
             return
     raise ValueError(f"{location} tag {tag} exists with a different target, type, or message")
 

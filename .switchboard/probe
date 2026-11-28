@@ -1,4 +1,4 @@
 #!/bin/bash
 set -euo pipefail
 printf 'revision %s tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
-exec python3.13 -m unittest -v tests.test_release.ReleaseTests.test_refuses_existing_local_tag_on_another_commit
+exec python3.13 -m unittest -v tests.test_release.ReleaseTests.test_refuses_existing_local_tag_with_another_message
