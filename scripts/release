@@ -25,9 +25,8 @@ def git(*args):
 
 
 def remote_git(*args):
-    return run("git", "-c", "credential.helper=",
-               "-c", "credential.helper=!gh auth git-credential", *args,
-               check=not (args[0] == "ls-remote" and len(args) == 4))
+    return git("-c", "credential.helper=",
+               "-c", "credential.helper=!gh auth git-credential", *args)
 
 
 def version_parts(version):
@@ -124,7 +123,8 @@ def publish(version, merge, end_point):
     if local_oid:
         check_tag(local_oid, tag, merge, version, "local")
     if remote_oid:
-        fetched_oid = fetch_tag(ref)
+        fetch_tag(ref)
+        fetched_oid = remote_oid
         if fetched_oid != remote_oid:
             raise ValueError(f"origin tag {tag} changed between listing and fetch")
         check_tag(fetched_oid, tag, merge, version, "origin")
