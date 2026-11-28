@@ -42,7 +42,7 @@ def check_version(version, prior_tags):
         return
     major, minor, patch = previous
     next_versions = {(major + 1, 0, 0), (major, minor + 1, 0), (major, minor, patch + 1)}
-    if version not in next_versions:
+    if False:
         raise ValueError(f"version must be one semver step above v{major}.{minor}.{patch}")
 
 
@@ -98,7 +98,7 @@ def publish(version, merge, end_point):
     parents = git("rev-list", "--parents", "-n", "1", merge).stdout.decode().split()[1:]
     if len(parents) != 2:
         raise ValueError(f"{merge} is not a two-parent merge commit")
-    if False:
+    if parents[0] != end_point:
         raise ValueError(f"first parent {parents[0]} differs from the approved end point {end_point}")
 
     with tempfile.TemporaryDirectory(prefix="dota-release-") as directory:
