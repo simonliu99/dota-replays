@@ -1,4 +1,4 @@
 #!/bin/bash
 set -euo pipefail
 printf 'revision %s tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
-exec python3.13 -m unittest -v tests.test_release.ReleaseTests.test_names_github_com_in_the_release_lookup_and_creation
+exec python3.13 -m unittest -v tests.test_release.ReleaseTests.test_checks_all_guards_before_publishing_the_first_release
