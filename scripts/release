@@ -143,6 +143,7 @@ def publish(version, merge, end_point):
         remote_git("push", "--no-follow-tags", REMOTE, f"{local_oid}:{ref}")
         remote_oid = local_oid
 
+    check_remote_oid(ref, remote_oid)
     if release is not None:
         print(release["url"])
         return
