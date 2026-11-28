@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Tag and publish an approved dota-replays release merge."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REPO = "simonliu99/dota-replays"
+REMOTE = f"https://github.com/{REPO}.git"
+VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def run(*args, check=True):
+    return subprocess.run(args, cwd=ROOT, capture_output=True, check=check)
+
+
+def git(*args, check=True):
+    return run("git", *args, check=check)
+
+
+def remote_git(*args):
+    return git("-c", "credential.helper=",
+               "-c", "credential.helper=!gh auth git-credential", *args)
+
+
+def version_parts(version):
+    match = VERSION.fullmatch(version)
+    if match is None:
+        raise ValueError(f"expected a stable x.y.z version, got {version!r}")
+    return tuple(map(int, match.groups()))
+
+
+def check_version(version, prior_tags):
+    previous = max(prior_tags, default=None)
+    if previous is None:
+        return
+    major, minor, patch = previous
+    next_versions = {(major + 1, 0, 0), (major, minor + 1, 0), (major, minor, patch + 1)}
+    if version not in next_versions:
+        raise ValueError(f"version must be one semver step above v{major}.{minor}.{patch}")
+
+
+def check_tag(oid, tag, merge, version, location):
+    if git("cat-file", "-t", oid).stdout == b"tag\n":
+        headers, _, message = git("cat-file", "tag", oid).stdout.partition(b"\n\n")
+        if (headers.splitlines()[:3] ==
+                [f"object {merge}".encode(), b"type commit", f"tag {tag}".encode()]
+                and message == f"{version}\n".encode()):
+            return
+    raise ValueError(f"{location} tag {tag} exists with a different target, type, or message")
+
+
+def read_release(tag):
+    result = run("gh", "release", "view", tag, "-R", REPO,
+                 "--json", "body,isDraft,name,url", check=False)
+    if result.returncode == 0:
+        return json.loads(result.stdout)
+    if result.stderr.strip() == b"release not found":
+        return None
+    raise subprocess.CalledProcessError(result.returncode, result.args, stderr=result.stderr)
+
+
+def publish(version, merge, end_point):
+    target = version_parts(version)
+    if SHA.fullmatch(merge) is None or SHA.fullmatch(end_point) is None:
+        raise ValueError("merge and end point must be full 40-character lowercase commit SHAs")
+    tag = f"v{version}"
+    ref = f"refs/tags/{tag}"
+
+    remote_git("fetch", "--no-tags", "--no-recurse-submodules", REMOTE,
+               "+refs/heads/master:refs/remotes/origin/master")
+    ancestor = git("merge-base", "--is-ancestor", merge, "refs/remotes/origin/master", check=False)
+    if ancestor.returncode:
+        raise ValueError(f"{merge} is not on origin/master or cannot be checked")
+    parents = git("rev-list", "--parents", "-n", "1", merge).stdout.decode().split()[1:]
+    if len(parents) != 2:
+        raise ValueError(f"{merge} is not a two-parent merge commit")
+    if parents[0] != end_point:
+        raise ValueError(f"first parent {parents[0]} differs from the approved end point {end_point}")
+
+    with tempfile.TemporaryDirectory(prefix="dota-release-") as directory:
+        changelog = Path(directory) / "CHANGELOG.md"
+        changelog.write_bytes(git("show", f"{merge}:CHANGELOG.md").stdout)
+        section = run(str(ROOT / "scripts" / "release-section.sh"), version, "--root", directory)
+
+    remote_tags = {
+        name.removeprefix("refs/tags/"): oid
+        for oid, name in (row.split("\t") for row in
+                          remote_git("ls-remote", "--tags", "--refs", REMOTE).stdout.decode().splitlines())
+    }
+    check_version(target, [
+        version_parts(name[1:]) for name in remote_tags
+        if name != tag and name.startswith("v") and VERSION.fullmatch(name[1:])
+    ])
+
+    local_refs = git("for-each-ref", "--format=%(objectname)%09%(refname)", ref).stdout.decode()
+    local_oid = next((oid for oid, name in (row.split("\t") for row in local_refs.splitlines())
+                      if name == ref), None)
+    remote_oid = remote_tags.get(tag)
+    if local_oid:
+        check_tag(local_oid, tag, merge, version, "local")
+    if remote_oid:
+        remote_git("fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                   REMOTE, ref)
+        check_tag(remote_oid, tag, merge, version, "origin")
+
+    release = read_release(tag)
+    if release is not None:
+        if (not remote_oid or release["isDraft"] or release["name"] != tag
+                or release["body"].rstrip("\n") != section.stdout.decode().rstrip("\n")):
+            raise ValueError(f"GitHub release {tag} exists and does not match the approved release")
+        print(release["url"])
+        return
+
+    if not remote_oid:
+        if not local_oid:
+            git("tag", "--annotate", "--no-sign", "--message", version, tag, merge)
+        remote_git("push", "--no-follow-tags", REMOTE, f"{ref}:{ref}")
+
+    # gh release create requires the remote tag with --verify-tag.
+    subprocess.run(
+        ("gh", "release", "create", tag, "-R", REPO, "--verify-tag",
+         "--title", tag, "--notes-file", "-"),
+        cwd=ROOT, input=section.stdout, check=True,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("publish")
+    command.add_argument("version")
+    command.add_argument("--merge", required=True)
+    command.add_argument("--end-point", required=True)
+    args = parser.parse_args()
+    try:
+        publish(args.version, args.merge, args.end_point)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        detail = getattr(error, "stderr", None)
+        if detail:
+            print(detail.decode(errors="replace").strip(), file=sys.stderr)
+        print(f"release: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
