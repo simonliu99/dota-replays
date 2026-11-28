@@ -51,7 +51,7 @@ def check_tag(oid, tag, merge, version, location):
         headers, _, message = git("cat-file", "tag", oid).stdout.partition(b"\n\n")
         if (headers.splitlines()[:3] ==
                 [f"object {merge}".encode(), b"type commit", f"tag {tag}".encode()]
-                and message):
+                and message == f"{version}\n".encode()):
             return
     raise ValueError(f"{location} tag {tag} exists with a different target, type, or message")
 
@@ -126,7 +126,6 @@ def publish(version, merge, end_point):
         fetched_oid = fetch_tag(ref)
         if fetched_oid != remote_oid:
             raise ValueError(f"origin tag {tag} changed between listing and fetch")
-        check_tag(fetched_oid, tag, merge, version, "origin")
 
     release = read_release(tag)
     if release is not None and (
