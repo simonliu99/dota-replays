@@ -10,8 +10,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-REPO = "simonliu99/dota-replays"
-REMOTE = f"https://github.com/{REPO}.git"
+REPO = "github.com/simonliu99/dota-replays"
+REMOTE = f"https://{REPO}.git"
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -20,8 +20,8 @@ def run(*args, check=True):
     return subprocess.run(args, cwd=ROOT, capture_output=True, check=check)
 
 
-def git(*args, check=True):
-    return run("git", *args, check=check)
+def git(*args):
+    return run("git", *args)
 
 
 def remote_git(*args):
@@ -56,6 +56,23 @@ def check_tag(oid, tag, merge, version, location):
     raise ValueError(f"{location} tag {tag} exists with a different target, type, or message")
 
 
+def fetch_tag(ref):
+    result = remote_git("fetch", "--porcelain", "--verbose", "--no-tags",
+                        "--no-recurse-submodules", REMOTE, ref)
+    # An explicit ref with no destination is reported as FETCH_HEAD. Read the
+    # OID in this command's output so a later fetch cannot change the result.
+    rows = [line.split() for line in result.stdout.decode().splitlines()]
+    if len(rows) == 1 and len(rows[0]) == 4 and rows[0][-1] == "FETCH_HEAD":
+        return rows[0][2]
+    raise ValueError(f"cannot identify the fetched origin tag {ref}")
+
+
+def check_remote_oid(ref, expected):
+    result = remote_git("ls-remote", "--tags", "--refs", REMOTE, ref)
+    if result.stdout != f"{expected}\t{ref}\n".encode():
+        raise ValueError(f"origin tag {ref} changed before publication")
+
+
 def read_release(tag):
     result = run("gh", "release", "view", tag, "-R", REPO,
                  "--json", "body,isDraft,name,url", check=False)
@@ -75,9 +92,9 @@ def publish(version, merge, end_point):
 
     remote_git("fetch", "--no-tags", "--no-recurse-submodules", REMOTE,
                "+refs/heads/master:refs/remotes/origin/master")
-    ancestor = git("merge-base", "--is-ancestor", merge, "refs/remotes/origin/master", check=False)
-    if ancestor.returncode:
-        raise ValueError(f"{merge} is not on origin/master or cannot be checked")
+    master_history = git("rev-list", "--first-parent", "refs/remotes/origin/master")
+    if merge.encode() not in master_history.stdout.splitlines():
+        raise ValueError(f"{merge} is not on origin/master's first-parent history")
     parents = git("rev-list", "--parents", "-n", "1", merge).stdout.decode().split()[1:]
     if len(parents) != 2:
         raise ValueError(f"{merge} is not a two-parent merge commit")
@@ -106,22 +123,30 @@ def publish(version, merge, end_point):
     if local_oid:
         check_tag(local_oid, tag, merge, version, "local")
     if remote_oid:
-        remote_git("fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                   REMOTE, ref)
-        check_tag(remote_oid, tag, merge, version, "origin")
+        fetched_oid = fetch_tag(ref)
+        if fetched_oid != remote_oid:
+            raise ValueError(f"origin tag {tag} changed between listing and fetch")
+        check_tag(fetched_oid, tag, merge, version, "origin")
 
     release = read_release(tag)
-    if release is not None:
-        if (not remote_oid or release["isDraft"] or release["name"] != tag
-                or release["body"].rstrip("\n") != section.stdout.decode().rstrip("\n")):
-            raise ValueError(f"GitHub release {tag} exists and does not match the approved release")
-        print(release["url"])
-        return
+    if release is not None and (
+        not remote_oid or release["isDraft"] or release["name"] != tag
+        or release["body"].rstrip("\n") != section.stdout.decode().rstrip("\n")
+    ):
+        raise ValueError(f"GitHub release {tag} exists and does not match the approved release")
 
     if not remote_oid:
         if not local_oid:
             git("tag", "--annotate", "--no-sign", "--message", version, tag, merge)
-        remote_git("push", "--no-follow-tags", REMOTE, f"{ref}:{ref}")
+            local_oid = git("rev-parse", "--verify", ref).stdout.decode().strip()
+            check_tag(local_oid, tag, merge, version, "local")
+        remote_git("push", "--no-follow-tags", REMOTE, f"{local_oid}:{ref}")
+        remote_oid = local_oid
+
+    check_remote_oid(ref, remote_oid)
+    if release is not None:
+        print(release["url"])
+        return
 
     # gh release create requires the remote tag with --verify-tag.
     subprocess.run(
