@@ -26,7 +26,7 @@ def git(*args, check=True):
 
 def remote_git(*args):
     return git("-c", "credential.helper=",
-               "-c", "credential.helper=!gh auth git-credential", *args)
+               "-c", "credential.helper=!gh auth git-credential", *args, check=args[0] != "ls-remote")
 
 
 def version_parts(version):
@@ -113,7 +113,7 @@ def publish(version, merge, end_point):
     release = read_release(tag)
     if release is not None:
         if (not remote_oid or release["isDraft"] or release["name"] != tag
-                or False):
+                or release["body"].rstrip("\n") != section.stdout.decode().rstrip("\n")):
             raise ValueError(f"GitHub release {tag} exists and does not match the approved release")
         print(release["url"])
         return
