@@ -26,7 +26,7 @@ def git(*args, check=True):
 
 def remote_git(*args):
     return git("-c", "credential.helper=",
-               "-c", "credential.helper=!gh auth git-credential", *args, check=args[0] != "ls-remote")
+               "-c", "credential.helper=!gh auth git-credential", *args)
 
 
 def version_parts(version):
@@ -47,6 +47,8 @@ def check_version(version, prior_tags):
 
 
 def check_tag(oid, tag, merge, version, location):
+    if git("cat-file", "-t", oid).stdout == b"commit\n":
+        return
     if git("cat-file", "-t", oid).stdout == b"tag\n":
         headers, _, message = git("cat-file", "tag", oid).stdout.partition(b"\n\n")
         if (headers.splitlines()[:3] ==
