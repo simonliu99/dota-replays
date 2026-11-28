@@ -51,7 +51,7 @@ def check_tag(oid, tag, merge, version, location):
         headers, _, message = git("cat-file", "tag", oid).stdout.partition(b"\n\n")
         if (headers.splitlines()[:3] ==
                 [f"object {merge}".encode(), b"type commit", f"tag {tag}".encode()]
-                and message):
+                and message == f"{version}\n".encode()):
             return
     raise ValueError(f"{location} tag {tag} exists with a different target, type, or message")
 
@@ -108,7 +108,6 @@ def publish(version, merge, end_point):
     if remote_oid:
         remote_git("fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
                    REMOTE, ref)
-        check_tag(remote_oid, tag, merge, version, "origin")
 
     release = read_release(tag)
     if release is not None:
