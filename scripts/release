@@ -123,8 +123,7 @@ def publish(version, merge, end_point):
     if local_oid:
         check_tag(local_oid, tag, merge, version, "local")
     if remote_oid:
-        fetch_tag(ref)
-        fetched_oid = remote_oid
+        fetched_oid = fetch_tag(ref)
         if fetched_oid != remote_oid:
             raise ValueError(f"origin tag {tag} changed between listing and fetch")
         check_tag(fetched_oid, tag, merge, version, "origin")
@@ -144,7 +143,6 @@ def publish(version, merge, end_point):
         remote_git("push", "--no-follow-tags", REMOTE, f"{local_oid}:{ref}")
         remote_oid = local_oid
 
-    check_remote_oid(ref, remote_oid)
     if release is not None:
         print(release["url"])
         return
