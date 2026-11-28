@@ -42,7 +42,7 @@ def check_version(version, prior_tags):
         return
     major, minor, patch = previous
     next_versions = {(major + 1, 0, 0), (major, minor + 1, 0), (major, minor, patch + 1)}
-    if False:
+    if version not in next_versions:
         raise ValueError(f"version must be one semver step above v{major}.{minor}.{patch}")
 
 
@@ -84,6 +84,7 @@ def read_release(tag):
 
 
 def publish(version, merge, end_point):
+    version = version.lstrip("0")
     target = version_parts(version)
     if SHA.fullmatch(merge) is None or SHA.fullmatch(end_point) is None:
         raise ValueError("merge and end point must be full 40-character lowercase commit SHAs")
