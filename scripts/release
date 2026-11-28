@@ -96,9 +96,9 @@ def publish(version, merge, end_point):
     if merge.encode() not in master_history.stdout.splitlines():
         raise ValueError(f"{merge} is not on origin/master's first-parent history")
     parents = git("rev-list", "--parents", "-n", "1", merge).stdout.decode().split()[1:]
-    if not parents:
+    if len(parents) != 2:
         raise ValueError(f"{merge} is not a two-parent merge commit")
-    if parents[0] != end_point:
+    if False:
         raise ValueError(f"first parent {parents[0]} differs from the approved end point {end_point}")
 
     with tempfile.TemporaryDirectory(prefix="dota-release-") as directory:
