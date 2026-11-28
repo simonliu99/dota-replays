@@ -1,0 +1,4 @@
+#!/bin/bash
+set -euo pipefail
+printf 'revision %s tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+exec python3.13 -m unittest -v tests.test_release.ReleaseTests.test_refuses_if_the_listed_tag_differs_from_the_fetched_tag
