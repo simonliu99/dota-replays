@@ -8,6 +8,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -25,6 +26,7 @@ PUBLISHED_MS = 1761716400000
 PLAYER = 86745912
 OTHER_PLAYER = 111620041
 FEBRUARY = "y:797597"   # 2024-02
+FAILURE_MONTH = "y:797596"  # 2024-03
 JANUARY = "y:797598"    # 2024-01
 
 
@@ -282,15 +284,15 @@ class PublishTestCase(unittest.TestCase):
                 )
         seed_database(self.path, players, matches)
 
-    def test_the_first_publish_puts_every_month_and_four_meta_documents(self):
+    def test_the_first_publish_puts_every_month_and_five_meta_documents(self):
         self.seed_one_match_per_month([(1, "One"), (2, "Two"), (3, "Three")])
 
         code, log = self.run_main()
 
         self.assertEqual(code, 0, log)
-        self.assertEqual(self.hub.writes("PUT"), 3 * 156 + 4)
+        self.assertEqual(self.hub.writes("PUT"), 3 * 156 + 5)
         self.assertEqual(self.hub.writes("DELETE"), 0)
-        self.assertEqual(len(self.hub.documents), 3 * 156 + 4)
+        self.assertEqual(len(self.hub.documents), 3 * 156 + 5)
         self.assertTrue(
             self.hub.paths("PUT")[-1].endswith("/docs/meta/summary"),
             self.hub.paths("PUT")[-1],
@@ -910,6 +912,247 @@ class PublishTestCase(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(invalid, [name])
 
+    def seed_failed_matches(self):
+        one, two = 8_700_000_001, 8_700_000_002
+        rows = [
+            {
+                "match_id": match_id,
+                "player_id": player_id,
+                "start_time": stamp(2024, 3, day),
+                "duration": 2_400,
+                "hero_id": 2 if match_id == two and player_id == OTHER_PLAYER else 1,
+                "kills": 5,
+                "deaths": 2,
+                "assists": 3,
+                "radiant_win": True,
+                "player_slot": 128 if match_id == two and player_id == OTHER_PLAYER else 0,
+            }
+            for match_id, player_id, day in (
+                (one, PLAYER, 19),
+                (two, PLAYER, 20),
+                (two, OTHER_PLAYER, 20),
+                (8_700_000_003, OTHER_PLAYER, 18),
+            )
+        ]
+        seed_database(self.path, [(PLAYER, "Arteezy"), (OTHER_PLAYER, "SumaiL")], rows)
+        with closing(Database(str(self.path))) as database:
+            database.record_download_attempt(one)
+            database.record_download_attempt(two)
+            database.record_download_attempt(two, "HTTP Error 502: upstream reason")
+            self.assertTrue(database.should_retry_download(one))
+            self.assertFalse(database.should_retry_download(two))
+        return one, two
+
+    def assert_failure_counts(self, total, exhausted):
+        for key in ("disk", "summary"):
+            with self.subTest(document=key):
+                document = self.hub.document("meta", key)
+                self.assertEqual(document["failed_downloads"], total)
+                self.assertEqual(document["exhausted_retries"], exhausted)
+
+    def test_failures_golden_preserves_shared_and_expired_attempts(self):
+        one, two = self.seed_failed_matches()
+        code, log = self.run_main()
+
+        self.assertEqual(code, 0, log)
+        document = self.hub.document("meta", "failures")
+        self.assertIsNotNone(document, "meta/failures was not published")
+        self.assertEqual(
+            self.hub.documents[("meta", "failures")],
+            (GOLDEN / "meta" / "failures.json").read_bytes(),
+        )
+        self.assertEqual(
+            [(entry["match_id"], entry["exhausted"]) for entry in document["failures"]],
+            [(two, True), (one, False)],
+        )
+        self.assert_failure_counts(2, 1)
+        paths = self.hub.paths("PUT")
+        self.assertLess(paths.index("/api/m/dota-replays/docs/meta/failures"),
+                        paths.index("/api/m/dota-replays/docs/meta/summary"))
+
+        with closing(Database(str(self.path))) as database:
+            database.record_download(two, "recovered.dem.zst", 123)
+            database.clear_download_attempts(two)
+        code, log = self.run_main()
+        self.assertEqual(code, 0, log)
+        self.assertEqual(
+            [entry["match_id"] for entry in self.hub.document("meta", "failures")["failures"]],
+            [one],
+        )
+        self.assert_failure_counts(1, 0)
+        for player_id in (PLAYER, OTHER_PLAYER):
+            collection = f"matches.{player_id}"
+            row = next(row for row in self.hub.document(collection, FAILURE_MONTH)["matches"]
+                       if row["match_id"] == two)
+            self.assertNotIn("download", row)
+            self.assertEqual(row["replay_file"], "recovered.dem.zst")
+
+    def test_month_goldens_show_match_retry_state_for_each_tracked_player(self):
+        _, shared = self.seed_failed_matches()
+        code, log = self.run_main()
+
+        self.assertEqual(code, 0, log)
+        collections = [f"matches.{player_id}" for player_id in (PLAYER, OTHER_PLAYER)]
+        first, second = [
+            self.hub.document(collection, FAILURE_MONTH)["matches"]
+            for collection in collections
+        ]
+        self.assertEqual([first[0]["match_id"], second[0]["match_id"]], [shared, shared])
+        self.assertEqual([first[0].get("download"), second[0].get("download")],
+                         ["exhausted", "exhausted"])
+        self.assertEqual([(first[0]["hero_id"], first[0]["win"]),
+                          (second[0]["hero_id"], second[0]["win"])], [(1, True), (2, False)])
+        self.assertEqual(first[1]["download"], "failed")
+        self.assertNotIn("download", second[1])
+        for collection in collections:
+            self.assertEqual(
+                self.hub.documents[(collection, FAILURE_MONTH)],
+                (GOLDEN / collection / f"{FAILURE_MONTH}.json").read_bytes(),
+            )
+
+    def test_a_verify_marked_missing_file_omits_the_month_download_field(self):
+        failed, _ = self.seed_failed_matches()
+        with closing(Database(str(self.path))) as database:
+            database.record_download(failed, "now-missing.dem.zst", 123)
+            database.update_on_disk_status(failed, False)
+        code, log = self.run_main()
+
+        self.assertEqual(code, 0, log)
+        match = self.hub.document(f"matches.{PLAYER}", FAILURE_MONTH)["matches"][1]
+        self.assertEqual(match["match_id"], failed)
+        self.assertIsNone(match["replay_file"])
+        self.assertNotIn("download", match)
+        entries = self.hub.document("meta", "failures")["failures"]
+        self.assertIn(failed, [entry["match_id"] for entry in entries])
+        self.assert_failure_counts(2, 1)
+
+    def test_only_fixed_download_error_diagnostics_are_published(self):
+        self.seed_one_match_per_month([(1, "One")], months=7)
+        errors = [
+            None,
+            "/dev/null/review-probe.part",
+            "HTTP Error 502: synthetic private reason",
+            "timed out",
+            "<urlopen error timed out>",
+            "HTTP Error 600: synthetic private reason",
+            "HTTP Error ５０２: synthetic private reason",
+        ]
+        expected = [None, None, "HTTP 502", "Timeout", "Timeout", None, None]
+        first_id = 8_000_000_000
+        with closing(Database(str(self.path))) as database:
+            for match_id, error in enumerate(errors, first_id):
+                database.record_download_attempt(match_id, error)
+        code, log = self.run_main()
+
+        self.assertEqual(code, 0, log)
+        entries = self.hub.document("meta", "failures")["failures"]
+        self.assertEqual({entry["match_id"]: entry["last_error"] for entry in entries},
+                         dict(enumerate(expected, first_id)))
+
+    def test_check_rejects_reordered_and_duplicate_failures(self):
+        self.seed_failed_matches()
+        self.assertEqual(self.run_main()[0], 0)
+        code, log = self.run_main("--check")
+        self.assertEqual(code, 0, log)
+        first, second = self.hub.document("meta", "failures")["failures"]
+
+        for label, failures in (("reordered", [second, first]),
+                                 ("duplicate", [first, first, second])):
+            with self.subTest(label=label):
+                self.hub.replace_document("meta", "failures", {
+                    "schema": 1, "failures": failures,
+                })
+                code, log = self.run_main("--check")
+                self.assertEqual(code, 1, log)
+                self.assertIn("meta/failures differs", log)
+
+    def test_check_and_publish_distinguish_a_numeric_exhausted_flag(self):
+        self.seed_failed_matches()
+        self.assertEqual(self.run_main()[0], 0)
+        document = self.hub.document("meta", "failures")
+        self.assertIs(document["failures"][1]["exhausted"], False)
+        document["failures"][1]["exhausted"] = 0
+        self.hub.replace_document("meta", "failures", document)
+
+        code, log = self.run_main("--check")
+        self.assertEqual(code, 1, log)
+        self.assertIn("meta/failures differs", log)
+        code, log = self.run_main()
+        self.assertEqual(code, 0, log)
+        repaired = self.hub.document("meta", "failures")
+        self.assertIs(repaired["failures"][1]["exhausted"], False)
+
+    def test_failure_counts_keep_orphans(self):
+        one, two = self.seed_failed_matches()
+        with closing(Database(str(self.path))) as database:
+            database.conn.execute("DELETE FROM players WHERE player_id = ?", (PLAYER,))
+            database.record_download_attempt(8_700_000_004)
+        code, log = self.run_main()
+
+        self.assertEqual(code, 0, log)
+        entries = self.hub.document("meta", "failures")["failures"]
+        self.assertEqual([entry["match_id"] for entry in entries], [two])
+        self.assertEqual(entries[0]["player_ids"], [OTHER_PLAYER])
+        self.assert_failure_counts(3, 1)
+
+    def test_failures_keep_the_newest_200_matches_with_ascending_id_ties(self):
+        first_id = 8_000_000_000
+        self.seed_one_match_per_month([(1, "One")], months=201)
+        with closing(Database(str(self.path))) as database:
+            for match_id in range(first_id, first_id + 201):
+                database.record_download_attempt(match_id)
+            database.conn.execute(
+                "UPDATE matches SET start_time = ? WHERE match_id IN (?, ?)",
+                (stamp(2013, 1, 5), first_id, first_id + 1),
+            )
+            database.conn.commit()
+        code, log = self.run_main()
+
+        self.assertEqual(code, 0, log)
+        entries = self.hub.document("meta", "failures")["failures"]
+        self.assertEqual([entry["match_id"] for entry in entries],
+                         [*range(first_id + 200, first_id + 1, -1), first_id])
+        self.assert_failure_counts(201, 0)
+        oldest_month = self.hub.document("matches.1", "y:798698")["matches"]
+        excluded = next(row for row in oldest_month if row["match_id"] == first_id + 1)
+        self.assertEqual(excluded["download"], "failed")
+
+    def test_failures_keep_only_the_ordered_prefix_that_fits_the_byte_limit(self):
+        player_ids = list(range(1_000_000_000, 1_000_000_128))
+        start_time = stamp(2024, 3, 20)
+        with closing(Database(str(self.path))) as database:
+            database.conn.executemany(
+                "INSERT INTO players (player_id, persona_name) VALUES (?, 'Player')",
+                [(player_id,) for player_id in player_ids],
+            )
+            database.conn.executemany(
+                "INSERT INTO matches (match_id, player_id, start_time) VALUES (?, ?, ?)",
+                [(match_id, player_id, start_time)
+                 for match_id in range(1, 201) for player_id in player_ids],
+            )
+            database.conn.executemany(
+                "INSERT INTO download_attempts (match_id, attempt_count) VALUES (?, 2)",
+                [(match_id,) for match_id in range(1, 201)],
+            )
+            database.conn.commit()
+            documents, _ = publish.build_index(database.conn, PUBLISHED_MS)
+
+        encoded = documents[("meta", "failures")]
+        value = json.loads(encoded)
+        entries = value["failures"]
+        self.assertGreater(len(entries), 0)
+        self.assertLess(len(entries), 200)
+        self.assertEqual([entry["match_id"] for entry in entries],
+                         list(range(1, len(entries) + 1)))
+        self.assertTrue(all(entry["player_ids"] == player_ids for entry in entries))
+        self.assertLessEqual(len(encoded), 256 * 1024)
+        entries.append(dict(entries[-1], match_id=len(entries) + 1))
+        self.assertGreater(len(publish.encode(value)), 256 * 1024)
+        for key in ("disk", "summary"):
+            document = json.loads(documents[("meta", key)])
+            self.assertEqual(document["failed_downloads"], 200)
+            self.assertEqual(document["exhausted_retries"], 200)
+
     def test_the_golden_documents_match_byte_for_byte(self):
         self.seed_golden()
 
@@ -919,8 +1162,10 @@ class PublishTestCase(unittest.TestCase):
         golden = {
             (path.parent.name, path.stem): path.read_bytes()
             for path in GOLDEN.glob("*/*.json")
+            if path.stem not in {"failures", FAILURE_MONTH}
         }
         self.assertTrue(golden, "tests/golden holds no documents")
+        golden[("meta", "failures")] = b'{"failures":[],"schema":1}'
         self.assertEqual(set(golden), set(self.hub.documents))
         for slot, value in golden.items():
             self.assertEqual(self.hub.documents[slot], value, f"{slot[0]}/{slot[1]}")
