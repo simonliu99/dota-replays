@@ -590,7 +590,7 @@ def _publish(store: Store, documents: dict, info: dict, meta: dict) -> int:
     puts = deletes = unchanged = 0
     for collection in sorted(expected_collections):
         expected = {
-            key: json.loads(value)
+            key: value
             for (document_collection, key), value in documents.items()
             if document_collection == collection and key != "summary"
         }
@@ -605,11 +605,17 @@ def _publish(store: Store, documents: dict, info: dict, meta: dict) -> int:
                     continue
                 store.delete(collection, key)
                 deletes += 1
-        for key in sorted(expected):
-            if key in have and have[key] == expected[key]:
-                unchanged += 1
-                continue
-            store.put(collection, key, documents[(collection, key)])
+        for key, value in sorted(expected.items()):
+            if key in have:
+                if (collection, key) == ("meta", "failures"):
+                    # JSON encoding distinguishes Booleans from equal Python numbers.
+                    same = encode(have[key]) == value
+                else:
+                    same = have[key] == json.loads(value)
+                if same:
+                    unchanged += 1
+                    continue
+            store.put(collection, key, value)
             puts += 1
 
     # meta/summary is written last, after every month it counts.
@@ -699,7 +705,7 @@ def _check(store: Store, documents: dict, info: dict, meta: dict) -> int:
             elif key not in expected:
                 problems.append(f"{collection}/{key} is not in the database's index")
             elif (collection, key) == ("meta", "failures"):
-                if stored[key] != expected[key]:
+                if encode(stored[key]) != documents[(collection, key)]:
                     problems.append("meta/failures differs from the database's index")
             else:
                 problems.extend(

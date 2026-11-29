@@ -1082,6 +1082,24 @@ class PublishTestCase(unittest.TestCase):
         repaired = self.hub.document("meta", "failures")
         self.assertIs(repaired["failures"][1]["exhausted"], False)
 
+    def test_check_and_publish_handle_an_escaped_surrogate_in_stored_failures(self):
+        self.seed_failed_matches()
+        self.assertEqual(self.run_main()[0], 0)
+        slot = ("meta", "failures")
+        original = self.hub.documents[slot]
+        document = self.hub.document(*slot)
+        document["failures"][1]["last_error"] = chr(0xD800)
+        # The hub can hold this escaped JSON string even though it has no UTF-8 spelling.
+        self.hub.documents[slot] = json.dumps(document).encode("ascii")
+        self.assertEqual(self.hub.document(*slot)["failures"][1]["last_error"], chr(0xD800))
+
+        code, log = self.run_main("--check")
+        self.assertEqual(code, 1, log)
+        self.assertIn("meta/failures differs", log)
+        code, log = self.run_main()
+        self.assertEqual(code, 0, log)
+        self.assertEqual(self.hub.documents[slot], original)
+
     def test_failure_counts_keep_orphans(self):
         one, two = self.seed_failed_matches()
         with closing(Database(str(self.path))) as database:
