@@ -247,6 +247,11 @@ def _published_download_error(error: str | None) -> str | None:
     return None
 
 
+def _same_failures(stored, expected) -> bool:
+    """Compare JSON types and array order, including escaped stored strings."""
+    return json.dumps(stored, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def _failures_document(connection: sqlite3.Connection) -> bytes:
     """Encode the newest reportable attempts that fit the store's limit."""
     rows = connection.execute(
@@ -590,7 +595,7 @@ def _publish(store: Store, documents: dict, info: dict, meta: dict) -> int:
     puts = deletes = unchanged = 0
     for collection in sorted(expected_collections):
         expected = {
-            key: value
+            key: json.loads(value)
             for (document_collection, key), value in documents.items()
             if document_collection == collection and key != "summary"
         }
@@ -608,14 +613,13 @@ def _publish(store: Store, documents: dict, info: dict, meta: dict) -> int:
         for key, value in sorted(expected.items()):
             if key in have:
                 if (collection, key) == ("meta", "failures"):
-                    # JSON encoding distinguishes Booleans from equal Python numbers.
-                    same = encode(have[key]) == value
+                    same = _same_failures(have[key], value)
                 else:
-                    same = have[key] == json.loads(value)
+                    same = have[key] == value
                 if same:
                     unchanged += 1
                     continue
-            store.put(collection, key, value)
+            store.put(collection, key, documents[(collection, key)])
             puts += 1
 
     # meta/summary is written last, after every month it counts.
@@ -705,7 +709,7 @@ def _check(store: Store, documents: dict, info: dict, meta: dict) -> int:
             elif key not in expected:
                 problems.append(f"{collection}/{key} is not in the database's index")
             elif (collection, key) == ("meta", "failures"):
-                if encode(stored[key]) != documents[(collection, key)]:
+                if not _same_failures(stored[key], expected[key]):
                     problems.append("meta/failures differs from the database's index")
             else:
                 problems.extend(
