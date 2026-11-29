@@ -1066,6 +1066,22 @@ class PublishTestCase(unittest.TestCase):
                 self.assertEqual(code, 1, log)
                 self.assertIn("meta/failures differs", log)
 
+    def test_check_and_publish_distinguish_a_numeric_exhausted_flag(self):
+        self.seed_failed_matches()
+        self.assertEqual(self.run_main()[0], 0)
+        document = self.hub.document("meta", "failures")
+        self.assertIs(document["failures"][1]["exhausted"], False)
+        document["failures"][1]["exhausted"] = 0
+        self.hub.replace_document("meta", "failures", document)
+
+        code, log = self.run_main("--check")
+        self.assertEqual(code, 1, log)
+        self.assertIn("meta/failures differs", log)
+        code, log = self.run_main()
+        self.assertEqual(code, 0, log)
+        repaired = self.hub.document("meta", "failures")
+        self.assertIs(repaired["failures"][1]["exhausted"], False)
+
     def test_failure_counts_keep_orphans(self):
         one, two = self.seed_failed_matches()
         with closing(Database(str(self.path))) as database:
