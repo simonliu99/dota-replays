@@ -1,0 +1,1 @@
+{"failures":[{"attempts":2,"exhausted":true,"last_error":"HTTP 502","match_id":8700000002,"player_ids":[86745912,111620041],"start_time":1710957600},{"attempts":1,"exhausted":false,"last_error":null,"match_id":8700000001,"player_ids":[86745912],"start_time":1710871200}],"schema":1}

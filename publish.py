@@ -26,8 +26,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
 
+from database import Database
 from opendota_client import OpenDotaClient, RateLimited
 
 logging.basicConfig(
@@ -46,6 +48,7 @@ MONTH_COLLECTION = "matches.{player_id}"
 LIST_PAGE = 20
 # A value is at most 256 KiB, and a month document is never split.
 MAX_VALUE = 256 * 1024
+FAILURES_LIMIT = 200
 # 75% of the store's 16 MiB per module, leaving room for the meta documents
 # and a month's growth between runs.
 MODULE_BUDGET = 12 * 1024 * 1024
@@ -87,9 +90,9 @@ def _connect(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def _count(connection: sqlite3.Connection, query: str) -> int:
+def _count(connection: sqlite3.Connection, query: str, parameters: tuple = ()) -> int:
     """Return the single count a query selects."""
-    return connection.execute(query).fetchone()[0]
+    return connection.execute(query, parameters).fetchone()[0]
 
 
 def _month_key(start_time: int) -> tuple[int, str]:
@@ -210,10 +213,9 @@ def _disk_document(connection: sqlite3.Connection, now_s: int, base: dict) -> di
 
 
 def _match_entry(row: sqlite3.Row, parsed: dict, download: sqlite3.Row | None,
-                 invalid: list) -> dict:
+                 invalid: list, attempts: int | None) -> dict:
     """Return one month document's match entry."""
-    win = _win(row)
-    return {
+    entry = {
         "match_id": row["match_id"],
         "start_time": row["start_time"],
         "duration": row["duration"],
@@ -221,10 +223,76 @@ def _match_entry(row: sqlite3.Row, parsed: dict, download: sqlite3.Row | None,
         "kills": row["kills"],
         "deaths": row["deaths"],
         "assists": row["assists"],
-        "win": win,
+        "win": _win(row),
         "parsed": bool(parsed),
         "replay_file": _replay_file(download, invalid),
     }
+    if attempts is not None and (download is None or download["on_disk"]):
+        entry["download"] = "exhausted" if _download_exhausted(attempts) else "failed"
+    return entry
+
+
+def _download_exhausted(attempts: int) -> bool:
+    return attempts >= Database.MAX_DOWNLOAD_ATTEMPTS
+
+
+def _published_download_error(error: str | None) -> str | None:
+    """Publish fixed diagnostics without copying exception details."""
+    if error in ("timed out", "<urlopen error timed out>"):
+        return "Timeout"
+    if error is not None:
+        status = re.match(r"HTTP Error ([1-5][0-9]{2}):", error)
+        if status:
+            return f"HTTP {status[1]}"
+    return None
+
+
+def _same_failures(stored, expected) -> bool:
+    """Compare JSON types and array order, including escaped stored strings."""
+    return json.dumps(stored, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def _failures_document(connection: sqlite3.Connection) -> bytes:
+    """Encode the newest reportable attempts that fit the store's limit."""
+    rows = connection.execute(
+        """
+        WITH newest AS (
+            SELECT a.match_id, MIN(m.start_time) AS start_time,
+                   a.attempt_count, a.last_error
+            FROM download_attempts AS a
+            JOIN matches AS m ON m.match_id = a.match_id
+            JOIN players AS p ON p.player_id = m.player_id
+            GROUP BY a.match_id
+            ORDER BY start_time DESC, a.match_id ASC
+            LIMIT ?
+        )
+        SELECT newest.*, m.player_id
+        FROM newest
+        JOIN matches AS m ON m.match_id = newest.match_id
+        JOIN players AS p ON p.player_id = m.player_id
+        ORDER BY newest.start_time DESC, newest.match_id ASC, m.player_id ASC
+        """,
+        (FAILURES_LIMIT,),
+    )
+    failures = []
+    document = {"schema": 1, "failures": failures}
+    size = len(encode(document))
+    for match_id, group in groupby(rows, key=lambda row: row["match_id"]):
+        first = next(group)
+        attempts = first["attempt_count"]
+        entry = {
+            "match_id": match_id,
+            "player_ids": [first["player_id"], *(row["player_id"] for row in group)],
+            "start_time": first["start_time"],
+            "attempts": attempts,
+            "last_error": _published_download_error(first["last_error"]),
+            "exhausted": _download_exhausted(attempts),
+        }
+        size += len(encode(entry)) + bool(failures)
+        if size > MAX_VALUE:
+            break
+        failures.append(entry)
+    return encode(document)
 
 
 def _base_counts(connection: sqlite3.Connection, players: int) -> dict:
@@ -245,7 +313,8 @@ def _base_counts(connection: sqlite3.Connection, players: int) -> dict:
         ),
         "failed_downloads": _count(connection, "SELECT COUNT(*) FROM download_attempts"),
         "exhausted_retries": _count(
-            connection, "SELECT COUNT(*) FROM download_attempts WHERE attempt_count >= 2"
+            connection, "SELECT COUNT(*) FROM download_attempts WHERE attempt_count >= ?",
+            (Database.MAX_DOWNLOAD_ATTEMPTS,),
         ),
     }
 
@@ -276,7 +345,8 @@ def build_index(connection: sqlite3.Connection, published_ms: int,
     """Return the index's documents and what the run did.
 
     `documents` maps (collection, key) to the value bytes to store, including
-    `meta/players`, `meta/disk`, `meta/heroes` when given, and `meta/summary`.
+    `meta/players`, `meta/disk`, `meta/failures`, `meta/heroes` when given,
+    and `meta/summary`.
     Months are added newest first while the module's stored bytes stay within
     `budget`; a month over the 256 KiB value limit is left out and reported.
     """
@@ -296,6 +366,9 @@ def build_index(connection: sqlite3.Connection, published_ms: int,
             "SELECT match_id, filename, on_disk FROM downloads"
         )
     }
+    attempt_counts = dict(connection.execute(
+        "SELECT match_id, attempt_count FROM download_attempts"
+    ))
     invalid: list[str] = []
 
     months: dict[tuple[int, int], dict] = {}
@@ -321,6 +394,7 @@ def build_index(connection: sqlite3.Connection, published_ms: int,
                     parsed.get(row["match_id"]),
                     downloads.get(row["match_id"]),
                     invalid,
+                    attempt_counts.get(row["match_id"]),
                 )
             )
 
@@ -340,6 +414,7 @@ def build_index(connection: sqlite3.Connection, published_ms: int,
     meta[("meta", "disk")] = encode(
         _disk_document(connection, published_ms // 1000, base)
     )
+    meta[("meta", "failures")] = _failures_document(connection)
     if heroes_value is not None:
         meta[("meta", "heroes")] = heroes_value
 
@@ -535,10 +610,15 @@ def _publish(store: Store, documents: dict, info: dict, meta: dict) -> int:
                     continue
                 store.delete(collection, key)
                 deletes += 1
-        for key in sorted(expected):
-            if key in have and have[key] == expected[key]:
-                unchanged += 1
-                continue
+        for key, value in sorted(expected.items()):
+            if key in have:
+                if (collection, key) == ("meta", "failures"):
+                    same = _same_failures(have[key], value)
+                else:
+                    same = have[key] == value
+                if same:
+                    unchanged += 1
+                    continue
             store.put(collection, key, documents[(collection, key)])
             puts += 1
 
@@ -628,6 +708,9 @@ def _check(store: Store, documents: dict, info: dict, meta: dict) -> int:
                 problems.append(f"{collection}/{key} is missing from the store")
             elif key not in expected:
                 problems.append(f"{collection}/{key} is not in the database's index")
+            elif (collection, key) == ("meta", "failures"):
+                if not _same_failures(stored[key], expected[key]):
+                    problems.append("meta/failures differs from the database's index")
             else:
                 problems.extend(
                     _differences(f"{collection}/{key}", stored[key], expected[key])
@@ -706,6 +789,8 @@ def main(argv: list[str] | None = None) -> int:
                 else _heroes_value(meta)
             )
             published_ms = int(time.time() * 1000)
+        # All documents and counts share one SQLite snapshot.
+        connection.execute("BEGIN")
         documents, info = build_index(connection, published_ms, heroes_value)
     except (sqlite3.Error, StoreError, ValueError) as error:
         logger.error(f"The index was not published: {error}")
