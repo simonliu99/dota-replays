@@ -19,6 +19,10 @@ a week.
 hub is restored from a backup, the next `update` or `verify` run repairs the
 published index.
 
+An `update` removes a replay's `.part` file left at the replay folder's top
+level by a stopped download once the file is 4 hours old; until then
+`verify`'s folder check reports it.
+
 ## Worker setup
 
 Each entry reads `SWITCHBOARD_BULK`, the node's local folder holding

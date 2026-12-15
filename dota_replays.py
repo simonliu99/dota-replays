@@ -23,6 +23,9 @@ from opendota_client import OpenDotaClient, RateLimited
 # Seconds a replay download may stay silent before it fails.
 DOWNLOAD_TIMEOUT = 60
 DOWNLOAD_CHUNK_SIZE = 8192
+# Seconds a replay's part file stays unmodified before an update removes it:
+# 3,600 s more than the update job's 10,800 s backstop (owner decision D31-3).
+PART_STALE_SECONDS = 14400
 
 # Log a progress line every this many items instead of a live progress bar.
 PROGRESS_INTERVAL = 25
@@ -329,8 +332,42 @@ class DotaReplays:
         )
         return name, written
 
+    def _remove_stale_parts(self) -> None:
+        """Remove the part files a stopped download left in the replay folder.
+
+        Only a regular file at the folder's top level, named as
+        _download_replay names a part and unmodified for PART_STALE_SECONDS,
+        is removed: never a replay, a symlink, a folder or a file in a
+        subfolder, and never a part a running download may still write.
+        """
+        now = _now()
+        try:
+            with os.scandir(self.replay_dir) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not name.endswith(".part"):
+                        continue
+                    try:
+                        _replay_url_name(name[: -len(".part")])
+                    except ValueError:
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        modified = entry.stat(follow_symlinks=False).st_mtime
+                        if now - modified < PART_STALE_SECONDS:
+                            logger.info(f"Kept recent part file {name}")
+                            continue
+                        os.unlink(entry.path)
+                        logger.info(f"Removed stale part file {name}")
+                    except OSError as error:
+                        logger.warning(f"Failed to remove stale part file {name}: {error}")
+        except OSError as error:
+            logger.warning(f"Failed to scan {self.replay_dir} for part files: {error}")
+
     def _download_replays(self, force_retry: bool = False) -> None:
         """Download replay files for matches with replay URLs."""
+        self._remove_stale_parts()
         matches = self.db.get_matches_with_replay_url(downloaded=False)
         if not matches:
             logger.info("No new replays to download")

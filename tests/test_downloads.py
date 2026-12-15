@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import replay_folder
 from database import Database
 from dota_replays import DotaReplays
 from opendota_client import OpenDotaClient
@@ -25,6 +26,10 @@ MATCH_ID = 8554321
 BZIP2_MAGIC = b"BZh"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 BODY = BZIP2_MAGIC + bytes(value % 256 for value in range(200_000))
+# The age a replay's part file reaches before an update removes it. The cases
+# keep their own copy of the 4-hour bound (D31-3) instead of importing it, so
+# a revision without the cleanup fails at an assertion, not an import.
+PART_AGE_BOUND = 4 * HOUR
 
 
 class ReplayDownloadTestCase(unittest.TestCase):
@@ -419,6 +424,230 @@ class ReplayDownloadTestCase(unittest.TestCase):
             {row["match_id"]: row["filename"] for row in self.db.get_downloads()},
             {MATCH_ID: f"{MATCH_ID}.dem.zst", other_match: "abcd_205.dem.zst"},
         )
+
+
+class StalePartTestCase(unittest.TestCase):
+    """Cases for the part files a stopped download leaves in the replay folder.
+
+    Every case runs against a fixed clock and sets each seeded file's own
+    modification time, a symlink's without following it.
+    """
+
+    # A match whose replay name differs from every seeded part: the old
+    # revision already overwrites and renames the part of a match it downloads.
+    ELIGIBLE_NAME = f"{MATCH_ID}_9.dem.bz2"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.db = Database(str(self.root / "dota_replays.db"))
+        self.addCleanup(self.db.close)
+        self.replay_dir = self.root / "replays"
+        self.replay_dir.mkdir()
+        self.now = int(time.time())
+
+    def app(self) -> DotaReplays:
+        return DotaReplays(
+            db=self.db,
+            client=OpenDotaClient(base_url=f"http://127.0.0.1:{closed_port()}/api"),
+            replay_dir=self.replay_dir,
+            wait_for_parse=False,
+        )
+
+    def age(self, path: Path, seconds: int) -> None:
+        stamp = self.now - seconds
+        os.utime(path, (stamp, stamp), follow_symlinks=False)
+
+    def seed_file(self, path: Path, body: bytes = b"partial", seconds: int = 2 * DAY) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        self.age(path, seconds)
+        return path
+
+    def seed_eligible_match(self) -> ReplayServer:
+        server = ReplayServer(BODY)
+        self.addCleanup(server.close)
+        self.db.upsert_player(PLAYER_ID, "Test Player")
+        self.db.insert_matches(
+            PLAYER_ID,
+            [
+                {
+                    "match_id": MATCH_ID,
+                    "start_time": self.now,
+                    "duration": 1200,
+                    "hero_id": 1,
+                    "kills": 0,
+                    "deaths": 0,
+                    "assists": 0,
+                    "radiant_win": True,
+                    "player_slot": 0,
+                }
+            ],
+        )
+        self.db.upsert_match_details(
+            MATCH_ID,
+            {
+                "match_id": MATCH_ID,
+                "version": 21,
+                "replay_url": f"{server.base_url}/570/{self.ELIGIBLE_NAME}",
+            },
+        )
+        return server
+
+    def run_downloads(self, now: int | None = None) -> list:
+        """Run one update's downloads at the fixed clock; return its log records."""
+        with patch("dota_replays._now", return_value=self.now if now is None else now):
+            with self.assertLogs("dota_replays", level="INFO") as captured:
+                self.app()._download_replays()
+        return captured.records
+
+    def warnings(self, records: list) -> list[str]:
+        return [record.getMessage() for record in records if record.levelname == "WARNING"]
+
+    def messages(self, records: list) -> str:
+        return "\n".join(record.getMessage() for record in records)
+
+    def test_a_stale_part_is_removed_and_the_folder_check_passes(self):
+        bz2_part = self.seed_file(self.replay_dir / "5_1.dem.bz2.part")
+        zst_part = self.seed_file(self.replay_dir / "6_2.dem.zst.part")
+
+        records = self.run_downloads()
+
+        self.assertFalse(bz2_part.exists())
+        self.assertFalse(zst_part.exists())
+        log = self.messages(records)
+        self.assertIn("Removed stale part file 5_1.dem.bz2.part", log)
+        self.assertIn("Removed stale part file 6_2.dem.zst.part", log)
+        with patch.dict(os.environ, {"DOTA_REPLAY_DIR": str(self.replay_dir)}):
+            with self.assertLogs("replay_folder", level="INFO"):
+                self.assertEqual(replay_folder.main(), 0)
+
+    def test_a_completed_replay_is_never_removed(self):
+        bz2 = self.seed_file(self.replay_dir / "6_2.dem.bz2", BZIP2_MAGIC + b"bz2")
+        zst = self.seed_file(self.replay_dir / "7_3.dem.zst", ZSTD_MAGIC + b"zst")
+        part = self.seed_file(self.replay_dir / "6_2.dem.bz2.part")
+
+        self.run_downloads()
+
+        self.assertTrue(bz2.is_file())
+        self.assertEqual(bz2.read_bytes(), BZIP2_MAGIC + b"bz2")
+        self.assertTrue(zst.is_file())
+        self.assertEqual(zst.read_bytes(), ZSTD_MAGIC + b"zst")
+        self.assertFalse(part.exists())
+
+    def test_a_symlink_or_folder_named_as_a_part_is_never_removed(self):
+        # The targets are aged too: a cleanup that follows a link reads the
+        # target's time, so a fresh target would hide that fault.
+        outside = self.seed_file(self.root / "outside.bin", b"outside")
+        replay = self.seed_file(self.replay_dir / "8_4.dem.bz2", BZIP2_MAGIC + b"replay")
+        link_out = self.replay_dir / "7_3.dem.bz2.part"
+        link_out.symlink_to(outside)
+        self.age(link_out, 2 * DAY)
+        link_in = self.replay_dir / "8_4.dem.bz2.part"
+        link_in.symlink_to(replay)
+        self.age(link_in, 2 * DAY)
+        folder = self.replay_dir / "9_5.dem.bz2.part"
+        folder.mkdir()
+        self.age(folder, 2 * DAY)
+        control = self.seed_file(self.replay_dir / "4_0.dem.bz2.part")
+
+        self.run_downloads()
+
+        self.assertFalse(control.exists())
+        self.assertTrue(link_out.is_symlink())
+        self.assertTrue(link_in.is_symlink())
+        self.assertEqual(outside.read_bytes(), b"outside")
+        self.assertEqual(replay.read_bytes(), BZIP2_MAGIC + b"replay")
+        self.assertTrue(folder.is_dir())
+
+    def test_a_part_outside_the_top_level_or_of_another_name_is_kept(self):
+        kept = [
+            self.root / "5_1.dem.bz2.part",
+            self.replay_dir / "db-backups" / "5_1.dem.bz2.part",
+            self.replay_dir / "sub" / "5_1.dem.bz2.part",
+            self.replay_dir / "notes.part",
+            self.replay_dir / "5_1.dem.part",
+            self.replay_dir / "5_1.dem.bz2.part.part",
+            self.replay_dir / ".5_1.dem.bz2.part",
+        ]
+        for path in kept:
+            self.seed_file(path, path.name.encode())
+        control = self.seed_file(self.replay_dir / "4_0.dem.bz2.part")
+
+        self.run_downloads()
+
+        self.assertFalse(control.exists())
+        for path in kept:
+            self.assertTrue(path.is_file(), path)
+            self.assertEqual(path.read_bytes(), path.name.encode(), path)
+
+    def test_a_part_still_being_written_is_kept(self):
+        part = self.seed_file(
+            self.replay_dir / "5_1.dem.bz2.part", seconds=PART_AGE_BOUND - 60
+        )
+
+        records = self.run_downloads()
+
+        self.assertIn("Kept recent part file 5_1.dem.bz2.part", self.messages(records))
+        self.assertTrue(part.exists())
+
+        # 120 s later the part is past the 4-hour bound, not a looser one.
+        self.run_downloads(now=self.now + 120)
+
+        self.assertFalse(part.exists())
+
+    def test_the_cleanup_runs_before_an_eligible_download(self):
+        server = self.seed_eligible_match()
+        part = self.seed_file(self.replay_dir / "5_1.dem.bz2.part")
+
+        self.run_downloads()
+
+        self.assertFalse(part.exists())
+        self.assertEqual((self.replay_dir / self.ELIGIBLE_NAME).read_bytes(), BODY)
+        self.assertEqual(len(server.requests), 1)
+
+    def test_a_part_that_cannot_be_removed_does_not_stop_the_run(self):
+        self.seed_eligible_match()
+        parts = [
+            self.seed_file(self.replay_dir / "5_1.dem.bz2.part"),
+            self.seed_file(self.replay_dir / "6_2.dem.bz2.part"),
+        ]
+        real_unlink = os.unlink
+        calls = []
+
+        # The first call fails, not a named file: scandir order is not fixed.
+        def unlink(path, *args, **kwargs):
+            calls.append(path)
+            if len(calls) == 1:
+                raise PermissionError(13, "Permission denied")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch("dota_replays.os.unlink", side_effect=unlink):
+            records = self.run_downloads()
+
+        left = [part for part in parts if part.exists()]
+        self.assertEqual(len(left), 1)
+        warnings = self.warnings(records)
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn(left[0].name, warnings[0])
+        self.assertEqual((self.replay_dir / self.ELIGIBLE_NAME).read_bytes(), BODY)
+
+    def test_a_folder_that_cannot_be_scanned_does_not_stop_the_run(self):
+        self.seed_eligible_match()
+
+        with patch(
+            "dota_replays.os.scandir",
+            side_effect=PermissionError(13, "Permission denied"),
+        ):
+            try:
+                records = self.run_downloads()
+            except OSError as error:
+                self.fail(f"the scan's error stopped the downloads: {error}")
+
+        warnings = self.warnings(records)
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertEqual((self.replay_dir / self.ELIGIBLE_NAME).read_bytes(), BODY)
 
 
 if __name__ == "__main__":
