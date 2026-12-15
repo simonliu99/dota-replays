@@ -589,8 +589,8 @@ class StalePartTestCase(unittest.TestCase):
 
         records = self.run_downloads()
 
-        self.assertIn("Kept recent part file 5_1.dem.bz2.part", self.messages(records))
         self.assertTrue(part.exists())
+        self.assertIn("Kept recent part file 5_1.dem.bz2.part", self.messages(records))
 
         # 120 s later the part is past the 4-hour bound, not a looser one.
         self.run_downloads(now=self.now + 120)
