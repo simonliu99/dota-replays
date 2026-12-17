@@ -21,6 +21,12 @@ switchboard's dota-replays page.
 Requires Python 3.10 or later as `python3`; macOS's own `python3` is 3.9, so
 check `python3 --version` first.
 
+The project uses the Python standard library. Its offline guard checks imports
+in tracked Python sources, including extensionless launchers with a Python
+shebang or the shell/Python preamble used by `scripts/sequence`. A third-party
+dependency requires explicit approval, pinned dependencies, and a pinned
+advisory check that fails on a known vulnerability before it can be added.
+
 ```bash
 git clone https://github.com/simonliu99/dota-replays.git
 cd dota-replays

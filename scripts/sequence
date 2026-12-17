@@ -29,10 +29,10 @@ exec "$found" "$0" "$@"
 #
 # The interpreter is python3.13 from PATH when it is there, else python3 when
 # it reports 3.12 or newer, else nothing runs and the script exits 2 naming
-# what it found (the shell preamble above compares the reported version). The
-# suite is `python -m unittest discover -v --durations 3` from the repository
-# root: `-v` gives the job's quiet limit a line per case, and `--durations`
-# names the slowest case.
+# what it found (the shell preamble above compares the reported version).
+#
+# The child runner uses unittest discovery from the repository root with `-v`
+# and `--durations 3`, and records the import guard's success separately.
 #
 # The run directory is created when it is missing and must be empty when it is
 # not. It holds `unittest.log` (the suite's merged output, also streamed to
@@ -43,12 +43,12 @@ exec "$found" "$0" "$@"
 #   load <1 min> <5 min> <15 min>
 #   step unittest rc=<n> wall=<s>s cpu=<s>s ran=<N> failures=<f> errors=<e> skipped=<k> verdict=<line>
 #   slowest <s>s <test id>
+#   dependency audit: 0 third-party packages to audit
 #   result PASS
 #
-# The last line is `result PASS`, `result FAIL unittest` or `result FAIL
-# timeout`; a run that is stopped has no `result` line, so it never reads as
-# green. The exit code is 0 exactly when the suite passed: the child exited 0,
-# the bound did not expire, the verdict is `OK...` and at least one test ran.
+# The last line is `result PASS` or `result FAIL` with a reason. A stopped
+# run has no `result` line. Success requires the import guard's completion
+# and a passing, nonempty suite within the bound.
 # A refusal (an unknown or missing argument, a non-empty run directory or a
 # dirty checkout) exits 2 before any summary or record. A HUP, INT or TERM
 # settles the step through the helper and dies by the signal. The suite stays
@@ -66,6 +66,7 @@ import re
 import resource
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -78,10 +79,10 @@ import run_queue_progress  # noqa: E402
 STEP = "unittest"
 BOUND = 570
 KILL_AFTER = 10
-SUITE = ("-m", "unittest", "discover", "-v", "--durations", "3")
 RAN = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
 VERDICT = re.compile(r"^(OK|FAILED)(?: \(([^)]*)\))?$")
 COUNTS = ("failures", "errors", "skipped")
+AUDIT_RESULT = "dependency audit: 0 third-party packages to audit"
 
 
 class Summary:
@@ -132,9 +133,17 @@ def parse_arguments(argv):
     return options
 
 
-def suite_argv():
+def suite_argv(guard_path):
     """Return the command that runs the suite under this interpreter."""
-    return [sys.executable] + list(SUITE)
+    return [sys.executable, "-m", "tests.sequence_runner", str(guard_path),
+            "discover", "-v", "--durations", "3"]
+
+
+def guard_succeeded(guard_path):
+    try:
+        return guard_path.read_bytes() == b"ok\n"
+    except OSError:
+        return False
 
 
 def expire(child, timed_out):
@@ -157,13 +166,14 @@ def kill(child):
         pass
 
 
-def run_suite(log_path, bound, timed_out):
+def run_suite(log_path, bound, timed_out, guard_path):
     """Run the suite, stream its output, and return its exit status and wall time."""
     started = time.monotonic()
     with log_path.open("w", encoding="utf-8") as log:
         child = subprocess.Popen(
-            suite_argv(),
+            suite_argv(guard_path),
             cwd=str(ROOT),
+            env={**os.environ, "PYTHON_COLORS": "0"},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -246,11 +256,15 @@ def main(argv):
         run_queue_progress.plan(STEP)
         run_queue_progress.record(STEP, "run", log=str(log_path))
         timed_out = threading.Event()
-        status, wall = run_suite(log_path, options.bound, timed_out)
+        with tempfile.TemporaryDirectory(prefix=".stdlib-guard-", dir=log_path.parent) as guard_dir:
+            guard_path = Path(guard_dir) / "passed"
+            status, wall = run_suite(log_path, options.bound, timed_out, guard_path)
+            guard_passed = guard_succeeded(guard_path)
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
         cpu = usage.ru_utime + usage.ru_stime
         ran, verdict, counts, slowest = parse_suite(log_path.read_text(encoding="utf-8"))
-        passed = not timed_out.is_set() and status == 0 and verdict.startswith("OK") and ran >= 1
+        suite_passed = not timed_out.is_set() and status == 0 and verdict.startswith("OK") and ran >= 1
+        passed = suite_passed and guard_passed
         summary.line(
             "step %s rc=%d wall=%.1fs cpu=%.1fs ran=%d failures=%d errors=%d "
             "skipped=%d verdict=%s"
@@ -260,12 +274,16 @@ def main(argv):
         if slowest:
             summary.line("slowest %s" % slowest)
         if passed:
+            summary.line(AUDIT_RESULT)
             last = "result PASS"
             detail = "ran %d, failures %d, errors %d, skipped %d" % (
                 ran, counts["failures"], counts["errors"], counts["skipped"])
         elif timed_out.is_set():
             last = "result FAIL timeout"
             detail = "timed out after %d s" % options.bound
+        elif suite_passed:
+            last = "result FAIL stdlib guard"
+            detail = "stdlib guard did not record success"
         else:
             last = "result FAIL %s" % STEP
             detail = "ran %d, failures %d, errors %d, skipped %d" % (
