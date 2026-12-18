@@ -133,15 +133,16 @@ def parse_arguments(argv):
     return options
 
 
-def suite_argv(guard_path):
+def suite_argv(guard_fd):
     """Return the command that runs the suite under this interpreter."""
-    return [sys.executable, "-m", "tests.sequence_runner", str(guard_path),
+    return [sys.executable, "-m", "tests.sequence_runner", str(guard_fd),
             "discover", "-v", "--durations", "3"]
 
 
-def guard_succeeded(guard_path):
+def guard_succeeded(guard_result):
     try:
-        return guard_path.read_bytes() == b"ok\n"
+        guard_result.seek(0)
+        return guard_result.read() == b"ok\n"
     except OSError:
         return False
 
@@ -166,14 +167,15 @@ def kill(child):
         pass
 
 
-def run_suite(log_path, bound, timed_out, guard_path):
+def run_suite(log_path, bound, timed_out, guard_fd):
     """Run the suite, stream its output, and return its exit status and wall time."""
     started = time.monotonic()
     with log_path.open("w", encoding="utf-8") as log:
         child = subprocess.Popen(
-            suite_argv(guard_path),
+            suite_argv(guard_fd),
             cwd=str(ROOT),
             env={**os.environ, "PYTHON_COLORS": "0"},
+            pass_fds=(guard_fd,),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -256,10 +258,9 @@ def main(argv):
         run_queue_progress.plan(STEP)
         run_queue_progress.record(STEP, "run", log=str(log_path))
         timed_out = threading.Event()
-        with tempfile.TemporaryDirectory(prefix=".stdlib-guard-", dir=log_path.parent) as guard_dir:
-            guard_path = Path(guard_dir) / "passed"
-            status, wall = run_suite(log_path, options.bound, timed_out, guard_path)
-            guard_passed = guard_succeeded(guard_path)
+        with tempfile.TemporaryFile(dir=log_path.parent) as guard_result:
+            status, wall = run_suite(log_path, options.bound, timed_out, guard_result.fileno())
+            guard_passed = guard_succeeded(guard_result)
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
         cpu = usage.ru_utime + usage.ru_stime
         ran, verdict, counts, slowest = parse_suite(log_path.read_text(encoding="utf-8"))

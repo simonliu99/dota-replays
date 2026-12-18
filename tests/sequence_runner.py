@@ -1,6 +1,6 @@
+import os
 import sys
 import unittest
-from pathlib import Path
 
 GUARD_MODULE = "tests.test_stdlib_only"
 GUARD_CLASS = "TestStandardLibraryOnly"
@@ -9,13 +9,15 @@ GUARD_CASE = (
 )
 
 
-def main(result_path: Path, arguments: list[str]) -> None:
+def main(result_fd: int, arguments: list[str]) -> None:
+    os.set_inheritable(result_fd, False)
+
     class GuardResult(unittest.TextTestResult):
         def addSuccess(self, test):
             super().addSuccess(test)
             guard_class = getattr(sys.modules.get(GUARD_MODULE), GUARD_CLASS, None)
             if type(test) is guard_class and test.id() == GUARD_CASE:
-                result_path.write_bytes(b"ok\n")
+                os.write(result_fd, b"ok\n")
 
     class GuardRunner(unittest.TextTestRunner):
         resultclass = GuardResult
@@ -24,4 +26,4 @@ def main(result_path: Path, arguments: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), [sys.argv[0], *sys.argv[2:]])
+    main(int(sys.argv[1]), [sys.argv[0], *sys.argv[2:]])

@@ -10,6 +10,7 @@ reaches a fixture.
 import hashlib
 import os
 import platform
+import selectors
 import shutil
 import signal
 import subprocess
@@ -87,13 +88,15 @@ class Fixture(unittest.TestCase):
         raise RuntimeError("the fixture raises")
 """
 
-HANGING = """\
+HANGING_READY = "hanging fixture ready"
+HANGING = f"""\
 import threading
 import unittest
 
 
 class Fixture(unittest.TestCase):
     def test_hangs(self):
+        print("\\n" + {HANGING_READY!r}, flush=True)
         # Bounded, so a run whose timer never fires still ends by itself.
         threading.Event().wait(120)
 """
@@ -387,36 +390,40 @@ class SequenceTestCase(unittest.TestCase):
     def test_a_term_settles_the_step_and_dies_by_the_signal(self):
         self.build(HANGING)
         run_dir = self.root / "run"
-        process = subprocess.Popen(
-            [str(self.repo / "scripts" / "sequence"), "--run", str(run_dir), "--bound", "60"],
-            cwd=str(self.repo),
-            env=self.env(self.bin),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        process = self.start(["--run", str(run_dir)])
+        ready = f"\n{HANGING_READY}\n".encode()
+        output = bytearray()
         try:
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if "step=unittest state=run" in self.progress.read_text(encoding="utf-8"):
-                    break
-                time.sleep(0.05)
-            else:
-                self.fail("scripts/sequence never recorded its running step")
+            deadline = time.monotonic() + self.HANG_GUARD
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while ready not in output:
+                    remaining = deadline - time.monotonic()
+                    self.assertTrue(remaining > 0 and selector.select(remaining), output)
+                    chunk = os.read(process.stdout.fileno(), 4096)
+                    self.assertTrue(chunk, output)
+                    output.extend(chunk)
+            output_lines = output.splitlines()
+            self.assertIn(GUARD_SUCCESS.encode(), output_lines)
+            self.assertLess(
+                output_lines.index(GUARD_SUCCESS.encode()),
+                output_lines.index(HANGING_READY.encode()),
+            )
             os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=self.HANG_GUARD)
+            self.finish(process)
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.communicate()
+            process.stdout.close()
         self.assertEqual(process.returncode, -signal.SIGTERM)
-        last = self.records()[-1]
-        self.assertEqual(tokens(last)["state"], "fail")
-        self.assertTrue(last.endswith("detail=stopped: signal TERM"), last)
+        records = self.records()
+        self.assertEqual([tokens(line)["state"] for line in records], ["pending", "run", "fail"])
+        self.assertTrue(records[-1].endswith("detail=stopped: signal TERM"), records)
         lines = self.summary_lines(run_dir)
         self.assertFalse([line for line in lines if line.startswith("result")])
         self.assertNotIn(AUDIT_RESULT, lines)
+        self.assertEqual({path.name for path in run_dir.iterdir()}, {"summary.txt", "unittest.log"})
 
     def test_a_dirty_tree_is_refused(self):
         self.build(PASSING)
