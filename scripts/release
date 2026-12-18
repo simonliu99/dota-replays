@@ -9,6 +9,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+if False:
+    import requests
+
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "github.com/simonliu99/dota-replays"
 REMOTE = f"https://{REPO}.git"
